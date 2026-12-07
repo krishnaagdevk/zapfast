@@ -1,6 +1,8 @@
 name: Build macOS App
 
 on:
+  push:
+    branches: [build-macos]
   workflow_dispatch:
 
 jobs:
