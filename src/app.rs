@@ -963,6 +963,36 @@ pub struct App {
     tray_locale: crate::i18n::Locale,
     /// Whether the app is running without a window.
     pub window_hidden: bool,
+    /// Whether the next background frame should drop cached egui textures (#1256).
+    low_memory_purge: bool,
+    /// Whether the unified unread-chats view across all accounts is open (#1315).
+    pub show_all_unread: bool,
+    /// Whether the sticker picker viewing area is expanded (#1322).
+    pub sticker_picker_expanded: bool,
+    /// Input buffer for renaming a sticker (#1322).
+    pub sticker_rename_input: String,
+    /// Input buffer for the Open WhatsApp Link modal.
+    pub link_input: String,
+    /// Zap AI conversation history.
+    pub zap_ai_messages: Vec<crate::zap_ai::ZapAiMessage>,
+    /// Zap AI composer text.
+    pub zap_ai_input: String,
+    /// Whether Zap AI is currently waiting for a reply.
+    pub zap_ai_busy: bool,
+    zap_ai_request_id: u64,
+    pub zap_ai_cli: crate::zap_ai::CliStatus,
+    pub zap_ai_chat_context: Option<crate::zap_ai::ZapAiChatContext>,
+    pub zap_ai_threads: Vec<crate::zap_ai::ZapAiThread>,
+    pub zap_ai_attached_images: Vec<std::path::PathBuf>,
+    pub zap_ai_modal_open: bool,
+    pub zap_ai_custom_open: bool,
+    pub zap_ai_model_search: String,
+    pub zap_ai_draft_name: String,
+    pub zap_ai_draft_url: String,
+    pub zap_ai_draft_key: String,
+    pub zap_ai_draft_model_id: String,
+    zap_ai_tx: std::sync::mpsc::Sender<crate::zap_ai::ZapAiEvent>,
+    zap_ai_rx: std::sync::mpsc::Receiver<crate::zap_ai::ZapAiEvent>,
     /// Whether window close should keep the process running.
     pub hide_intent: bool,
     /// Whether a headless app should create a window.
@@ -1502,6 +1532,29 @@ impl App {
         }
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
+        let zap_ai_history_path = app.dirs.state.join("zap_ai_history.json");
+        app.zap_ai_threads = crate::zap_ai::load_history(&zap_ai_history_path);
+        let zap_ai_cache_path = app.dirs.cache.join("zap_ai_discovery.json");
+        if let Some(cached) = crate::zap_ai::load_cache(&zap_ai_cache_path) {
+            app.zap_ai_cli = cached;
+        }
+        if app.settings.zap_ai.auto_bootstrap_clis {
+            app.zap_ai_cli.bootstrapping = true;
+            crate::zap_ai::spawn_bootstrap(
+                app.settings.zap_ai.clone(),
+                Some(zap_ai_cache_path),
+                waker.clone(),
+                app.zap_ai_tx.clone(),
+            );
+        } else {
+            app.zap_ai_cli.bootstrapping = true;
+            crate::zap_ai::spawn_discover(
+                app.settings.zap_ai.clone(),
+                Some(zap_ai_cache_path),
+                waker.clone(),
+                app.zap_ai_tx.clone(),
+            );
+        }
         let _ = app.roster.save_to(&app.files, &app.dirs.accounts_file());
         Ok(app)
     }
@@ -1586,6 +1639,7 @@ impl App {
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
+        let (zap_ai_tx, zap_ai_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             dirs,
             settings,
@@ -1823,6 +1877,28 @@ impl App {
             tray_lockable,
             tray_locale: locale,
             window_hidden: false,
+            low_memory_purge: false,
+            show_all_unread: false,
+            sticker_picker_expanded: false,
+            sticker_rename_input: String::new(),
+            link_input: String::new(),
+            zap_ai_messages: Vec::new(),
+            zap_ai_input: String::new(),
+            zap_ai_busy: false,
+            zap_ai_request_id: 0,
+            zap_ai_cli: crate::zap_ai::CliStatus::default(),
+            zap_ai_chat_context: None,
+            zap_ai_threads: Vec::new(),
+            zap_ai_attached_images: Vec::new(),
+            zap_ai_modal_open: false,
+            zap_ai_custom_open: false,
+            zap_ai_model_search: String::new(),
+            zap_ai_draft_name: String::new(),
+            zap_ai_draft_url: String::new(),
+            zap_ai_draft_key: String::new(),
+            zap_ai_draft_model_id: String::new(),
+            zap_ai_tx,
+            zap_ai_rx,
             hide_intent: false,
             wants_show: false,
             tray_wait: None,
@@ -2247,6 +2323,17 @@ impl App {
         // The window is gone with the full screen it was in; a new one starts
         // at its normal size.
         self.call_fullscreen = false;
+        if self.settings.low_memory_tray && !self.reopen {
+            for account in &mut self.accounts {
+                account.conversations.clear();
+            }
+            self.picker = None;
+            self.info = None;
+            self.viewer_media.clear();
+            self.viewer_media_chat = None;
+            self.viewer_media_state.clear();
+            self.low_memory_purge = true;
+        }
         // Wayland's clipboard belongs to the client that made the selection,
         // and this one stops answering for it with its window: eframe keeps
         // the event loop for the next window without dispatching it, so other
@@ -2831,6 +2918,12 @@ impl App {
         self.theme_transition = fastframe_theme::Transition::default();
         self.zoom_applied = false;
         self.window_hidden = false;
+        self.low_memory_purge = false;
+        if self.settings.low_memory_tray
+            && let Some(chat) = self.open_chat.clone()
+        {
+            self.ensure_loaded(&chat);
+        }
         self.paste_keys = PasteKeys::default();
         self.hide_intent = false;
         self.wants_show = false;
@@ -2856,6 +2949,46 @@ impl App {
 
     pub fn is_connected(&self) -> bool {
         self.link.is_connected()
+    }
+
+    fn drain_zap_ai_events(&mut self) {
+        while let Ok(event) = self.zap_ai_rx.try_recv() {
+            match event {
+                crate::zap_ai::ZapAiEvent::CliStatus(status) => {
+                    self.zap_ai_cli = status;
+                }
+                crate::zap_ai::ZapAiEvent::AttachedPhotos(paths) => {
+                    for p in paths {
+                        if !self.zap_ai_attached_images.contains(&p) {
+                            self.zap_ai_attached_images.push(p);
+                        }
+                    }
+                }
+                crate::zap_ai::ZapAiEvent::Reply { id, result } => {
+                    if id != self.zap_ai_request_id {
+                        continue;
+                    }
+                    self.zap_ai_busy = false;
+                    match result {
+                        Ok((text, provider)) => {
+                            self.zap_ai_messages.push(crate::zap_ai::ZapAiMessage {
+                                role: crate::zap_ai::ZapAiRole::Assistant,
+                                text,
+                                provider_used: Some(provider),
+                            });
+                        }
+                        Err(error) => {
+                            self.zap_ai_messages.push(crate::zap_ai::ZapAiMessage {
+                                role: crate::zap_ai::ZapAiRole::Assistant,
+                                text: format!("Error: {error}"),
+                                provider_used: Some("Error".to_owned()),
+                            });
+                        }
+                    }
+                    self.sync_zap_ai_thread();
+                }
+            }
+        }
     }
 
     /// How the chat list is drawn right now. Hiding it leaves a column of
@@ -3177,6 +3310,146 @@ impl App {
         match self.chat(id) {
             Some(chat) => self.chat_title(chat),
             None => self.display_name(id),
+        }
+    }
+
+    /// Saves the active Zap AI messages into the per-chat history list and
+    /// persists them to disk so switching chats or toggling the panel keeps
+    /// every chat's AI history intact.
+    pub fn sync_zap_ai_thread(&mut self) {
+        let (key, title) = match &self.zap_ai_chat_context {
+            Some(ctx) => (ctx.chat_id.clone(), ctx.chat_title.clone()),
+            None => (
+                crate::zap_ai::GENERAL_THREAD_KEY.to_owned(),
+                "General".to_owned(),
+            ),
+        };
+        if let Some(pos) = self.zap_ai_threads.iter().position(|t| t.key == key) {
+            if self.zap_ai_messages.is_empty() {
+                self.zap_ai_threads.remove(pos);
+            } else {
+                self.zap_ai_threads[pos].title = title;
+                self.zap_ai_threads[pos].messages = self.zap_ai_messages.clone();
+            }
+        } else if !self.zap_ai_messages.is_empty() {
+            self.zap_ai_threads.push(crate::zap_ai::ZapAiThread {
+                key,
+                title,
+                messages: self.zap_ai_messages.clone(),
+            });
+        }
+        let history_path = self.dirs.state.join("zap_ai_history.json");
+        crate::zap_ai::save_history(&history_path, &self.zap_ai_threads);
+    }
+
+    /// Collects recent messages, reactions/emojis, and downloaded photo paths
+    /// from the open chat for Zap AI analysis and reply drafting.
+    pub fn build_zap_ai_chat_context(&self, chat_id: &str) -> crate::zap_ai::ZapAiChatContext {
+        use std::collections::BTreeMap;
+        let chat_title = self.chat_title_of(chat_id);
+        let relevant: Vec<&crate::model::Message> = self
+            .conversations
+            .get(chat_id)
+            .map(|conv| {
+                conv.messages
+                    .iter()
+                    .rev()
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut lines = Vec::new();
+        let mut emoji_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut image_paths = Vec::new();
+
+        for msg in &relevant {
+            let who = if msg.from_me {
+                "Me".to_owned()
+            } else if let Some(name) = msg.sender_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                name.to_owned()
+            } else {
+                chat_title.clone()
+            };
+            let body = match &msg.content {
+                crate::model::Content::Text { text, .. }
+                | crate::model::Content::Interactive { text, .. } => text.clone(),
+                crate::model::Content::Image { caption, media, .. } => {
+                    if let Some(path) = &media.path
+                        && path.is_file()
+                    {
+                        image_paths.push(path.clone());
+                    }
+                    match caption.as_deref().filter(|c| !c.trim().is_empty()) {
+                        Some(cap) => format!("[Photo: {cap}]"),
+                        None => "[Photo]".to_owned(),
+                    }
+                }
+                crate::model::Content::Video { caption, gif, .. } => {
+                    let tag = if *gif { "GIF" } else { "Video" };
+                    match caption.as_deref().filter(|c| !c.trim().is_empty()) {
+                        Some(cap) => format!("[{tag}: {cap}]"),
+                        None => format!("[{tag}]"),
+                    }
+                }
+                crate::model::Content::Audio { voice_note, .. } => {
+                    if *voice_note {
+                        "[Voice note]".to_owned()
+                    } else {
+                        "[Audio]".to_owned()
+                    }
+                }
+                crate::model::Content::Document {
+                    file_name, caption, ..
+                } => match caption.as_deref().filter(|c| !c.trim().is_empty()) {
+                    Some(cap) => format!("[Document {file_name}: {cap}]"),
+                    None => format!("[Document {file_name}]"),
+                },
+                crate::model::Content::Sticker { .. } => "[Sticker]".to_owned(),
+                _ => "[Message]".to_owned(),
+            };
+            for ch in body.chars() {
+                if ('\u{1F300}'..='\u{1FAFF}').contains(&ch)
+                    || ('\u{2600}'..='\u{27BF}').contains(&ch)
+                {
+                    *emoji_counts.entry(ch.to_string()).or_insert(0) += 1;
+                }
+            }
+            let mut line = format!("{who}: {body}");
+            if !msg.reactions.is_empty() {
+                let mut rx = Vec::new();
+                for r in &msg.reactions {
+                    *emoji_counts.entry(r.emoji.clone()).or_insert(0) += 1;
+                    rx.push(r.emoji.clone());
+                }
+                line.push_str(&format!(" [reactions: {}]", rx.join(" ")));
+            }
+            lines.push(line);
+        }
+
+        // Keep up to 3 most recent downloaded photos.
+        if image_paths.len() > 3 {
+            image_paths = image_paths.split_off(image_paths.len() - 3);
+        }
+        let mut emojis: Vec<(String, usize)> = emoji_counts.into_iter().collect();
+        emojis.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let emoji_summary = emojis
+            .into_iter()
+            .take(12)
+            .map(|(e, c)| format!("{e}×{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        crate::zap_ai::ZapAiChatContext {
+            chat_id: chat_id.to_owned(),
+            chat_title,
+            transcript: lines.join("\n"),
+            message_count: relevant.len(),
+            emoji_summary,
+            image_paths,
         }
     }
 
@@ -3634,6 +3907,21 @@ impl App {
             .iter()
             .filter(|chat| {
                 !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat)
+            })
+            .count()
+    }
+
+    /// Total unarchived, unlocked, non-channel unread chats across all
+    /// linked accounts (#1315).
+    pub fn all_unread_count(&self) -> usize {
+        self.accounts
+            .iter()
+            .flat_map(|account| account.chats.iter())
+            .filter(|chat| {
+                !chat.archived
+                    && !chat.locked
+                    && !chat.is_channel()
+                    && (chat.unread > 0 || chat.marked_unread)
             })
             .count()
     }
@@ -7241,10 +7529,11 @@ impl App {
     /// follow every way a chat opens, closes or disappears.
     fn sync_prefetch(&mut self) {
         let active = self.active;
+        let pause_for_tray = self.window_hidden && self.settings.low_memory_tray;
         for (index, account) in self.accounts.iter_mut().enumerate() {
             let wanted = (
-                account.settings.history_prefetch,
-                (index == active)
+                !pause_for_tray && account.settings.history_prefetch,
+                (!pause_for_tray && index == active)
                     .then(|| account.open_chat.clone())
                     .flatten(),
             );
@@ -7407,7 +7696,8 @@ impl App {
                     == egui::Theme::Dark
             }
         };
-        let palette = self.settings.cached_palette().unwrap_or_else(|| {
+        #[allow(unused_mut)]
+        let mut palette = self.settings.cached_palette().unwrap_or_else(|| {
             if self.settings.theme == ThemeChoice::Messages {
                 if dark {
                     Palette::messages()
@@ -7420,6 +7710,16 @@ impl App {
                 Palette::light()
             }
         });
+        #[cfg(target_os = "linux")]
+        if self.settings.cached_palette().is_none()
+            && self.settings.theme == ThemeChoice::System
+            && let Some(accent) = self
+                .system_appearance
+                .as_ref()
+                .and_then(crate::appearance::SystemAppearance::accent)
+        {
+            palette = palette.with_accent(accent);
+        }
         if crate::theme::apply_text_rendering_change(ctx) {
             self.applied_dark = None;
         }
@@ -9345,6 +9645,18 @@ impl App {
                     self.new_contact_last.clear();
                     self.new_contact_pending = false;
                 }
+                if dialog == Dialog::OpenLink {
+                    self.link_input.clear();
+                }
+                if let Dialog::RenameSticker { path } = &dialog {
+                    self.sticker_rename_input = self
+                        .account()
+                        .settings
+                        .sticker_names
+                        .get(path)
+                        .cloned()
+                        .unwrap_or_default();
+                }
                 self.contact_edit = None;
                 self.group_name_edit = None;
                 self.group_description_edit = None;
@@ -10235,6 +10547,165 @@ impl App {
                 self.app_lock.note_input();
                 self.mark_settings_dirty();
             }
+            Action::ShowAllUnread(show) => {
+                if show && self.locked_folder {
+                    self.close_locked_folder();
+                    self.search.clear();
+                    self.search_hits.clear();
+                }
+                self.show_all_unread = show;
+                if show {
+                    self.show_archived = false;
+                    self.show_starred = false;
+                }
+            }
+            Action::OpenAccountChat { account, chat } => {
+                self.show_all_unread = false;
+                self.switch_account(&account);
+                self.open_chat(chat);
+            }
+            Action::ToggleStickerPickerExpanded => {
+                self.sticker_picker_expanded = !self.sticker_picker_expanded;
+            }
+            Action::SetStickerName { path, name } => {
+                let trimmed = name.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.account_mut().settings.sticker_names.remove(&path);
+                } else {
+                    self.account_mut()
+                        .settings
+                        .sticker_names
+                        .insert(path, trimmed);
+                }
+                self.account_mut().mark_settings_dirty();
+            }
+            Action::OpenZapAiForChat(chat_id) => {
+                let same_chat = self
+                    .zap_ai_chat_context
+                    .as_ref()
+                    .is_some_and(|c| c.chat_id == chat_id);
+                if self.zap_ai_modal_open && same_chat {
+                    self.sync_zap_ai_thread();
+                    self.zap_ai_modal_open = false;
+                } else {
+                    if !same_chat {
+                        self.sync_zap_ai_thread();
+                        self.zap_ai_busy = false;
+                        self.zap_ai_request_id = self.zap_ai_request_id.wrapping_add(1);
+                        self.zap_ai_messages = self
+                            .zap_ai_threads
+                            .iter()
+                            .find(|t| t.key == chat_id)
+                            .map(|t| t.messages.clone())
+                            .unwrap_or_default();
+                    }
+                    self.zap_ai_chat_context = Some(self.build_zap_ai_chat_context(&chat_id));
+                    self.zap_ai_modal_open = true;
+                }
+            }
+            Action::CloseZapAiModal => {
+                self.sync_zap_ai_thread();
+                self.zap_ai_modal_open = false;
+            }
+            Action::DetachZapAiChat => {
+                self.sync_zap_ai_thread();
+                self.zap_ai_chat_context = None;
+                self.zap_ai_messages = self
+                    .zap_ai_threads
+                    .iter()
+                    .find(|t| t.key == crate::zap_ai::GENERAL_THREAD_KEY)
+                    .map(|t| t.messages.clone())
+                    .unwrap_or_default();
+            }
+            Action::UseZapAiReply { chat, text } => {
+                self.composer = text;
+                self.open_chat(chat);
+                self.page = Page::Chats;
+            }
+            Action::PickZapAiPhotos => {
+                crate::zap_ai::spawn_pick_photos(self.waker.clone(), self.zap_ai_tx.clone());
+            }
+            Action::RemoveZapAiPhoto(idx) => {
+                if idx < self.zap_ai_attached_images.len() {
+                    self.zap_ai_attached_images.remove(idx);
+                }
+            }
+            Action::SelectZapAiHistory(key) => {
+                self.sync_zap_ai_thread();
+                self.zap_ai_busy = false;
+                self.zap_ai_request_id = self.zap_ai_request_id.wrapping_add(1);
+                self.zap_ai_messages = self
+                    .zap_ai_threads
+                    .iter()
+                    .find(|t| t.key == key)
+                    .map(|t| t.messages.clone())
+                    .unwrap_or_default();
+                if key == crate::zap_ai::GENERAL_THREAD_KEY {
+                    self.zap_ai_chat_context = None;
+                } else {
+                    self.zap_ai_chat_context = Some(self.build_zap_ai_chat_context(&key));
+                }
+            }
+            Action::SendZapAiPrompt(prompt) => {
+                let prompt = prompt.trim().to_owned();
+                if !prompt.is_empty() && !self.zap_ai_busy {
+                    let history = self.zap_ai_messages.clone();
+                    let attached = std::mem::take(&mut self.zap_ai_attached_images);
+                    self.zap_ai_messages.push(crate::zap_ai::ZapAiMessage {
+                        role: crate::zap_ai::ZapAiRole::User,
+                        text: prompt.clone(),
+                        provider_used: None,
+                    });
+                    self.sync_zap_ai_thread();
+                    self.zap_ai_busy = true;
+                    self.zap_ai_request_id = self.zap_ai_request_id.wrapping_add(1);
+                    crate::zap_ai::spawn_ask(
+                        crate::zap_ai::ZapAiAsk {
+                            id: self.zap_ai_request_id,
+                            settings: self.settings.zap_ai.clone(),
+                            history,
+                            chat_context: self.zap_ai_chat_context.clone(),
+                            attached_images: attached,
+                            prompt,
+                        },
+                        self.waker.clone(),
+                        self.zap_ai_tx.clone(),
+                    );
+                }
+            }
+            Action::ClearZapAi => {
+                self.zap_ai_messages.clear();
+                self.zap_ai_attached_images.clear();
+                self.zap_ai_busy = false;
+                self.zap_ai_request_id = self.zap_ai_request_id.wrapping_add(1);
+                self.sync_zap_ai_thread();
+            }
+            Action::BootstrapZapAiClis => {
+                if !self.zap_ai_cli.bootstrapping {
+                    self.zap_ai_cli.bootstrapping = true;
+                    crate::zap_ai::spawn_bootstrap(
+                        self.settings.zap_ai.clone(),
+                        Some(self.dirs.cache.join("zap_ai_discovery.json")),
+                        self.waker.clone(),
+                        self.zap_ai_tx.clone(),
+                    );
+                }
+            }
+            Action::ScanZapAi => {
+                if !self.zap_ai_cli.bootstrapping {
+                    self.zap_ai_cli.bootstrapping = true;
+                    crate::zap_ai::spawn_discover(
+                        self.settings.zap_ai.clone(),
+                        Some(self.dirs.cache.join("zap_ai_discovery.json")),
+                        self.waker.clone(),
+                        self.zap_ai_tx.clone(),
+                    );
+                }
+            }
+            Action::RegisterDeepLinks => match crate::deeplink::register_os_handlers() {
+                Ok(message) => self.toast(message),
+                Err(error) => self.toast_error(error),
+            },
             Action::Reconnect => self.backend.send(Command::Reconnect),
             Action::StartOverArchive => {
                 self.dialog = None;
@@ -10688,6 +11159,9 @@ impl App {
         if self.window_hidden || ctx.input(|input| input.viewport().focused) == Some(false) {
             self.window_focused = false;
         }
+        if std::mem::take(&mut self.low_memory_purge) && self.window_hidden {
+            crate::image_cache::clear(ctx);
+        }
         self.tick_app_lock(ctx);
         self.tick_login_item();
         // Nobody reads behind the lock screen: messages stay unread, the
@@ -10702,6 +11176,7 @@ impl App {
         #[cfg(target_os = "macos")]
         self.actions.extend(crate::macos::drain(self.window_hidden));
         self.handle_control_commands();
+        self.drain_zap_ai_events();
         self.poll_custom_themes();
         let wallpaper = self.account().settings.wallpaper_image.clone();
         self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);

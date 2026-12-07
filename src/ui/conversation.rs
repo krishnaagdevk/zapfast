@@ -477,14 +477,14 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     0.0
                 };
                 let extra = room.right + caption_gap(room.right);
-                let buttons = if narrow { 3.0 } else { 2.0 } + call_buttons;
+                let buttons = if narrow { 4.0 } else { 3.0 } + call_buttons;
                 // In a narrow pane, or on vibrant glass, which takes more room,
                 // Search and the call buttons go into More rather than push
                 // the name under them.
                 let folded = !header_fits(ui.available_width(), buttons, extra, palette.vibrant())
                     && !call_here;
                 let (buttons, call_buttons) = if folded {
-                    (buttons - call_buttons - 1.0, 0.0)
+                    (buttons - call_buttons - 2.0, 0.0)
                 } else {
                     (buttons, call_buttons)
                 };
@@ -690,6 +690,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         ui,
                         &[
                             search_label.as_ref(),
+                            "Ask Zap AI",
                             voice_call_label.as_ref(),
                             video_call_label.as_ref(),
                             info_label.as_ref(),
@@ -715,6 +716,14 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         .frame(widgets::menu_frame(&palette))
                         .show(|ui| {
                             if folded {
+                                if widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Sparkles),
+                                    "Ask Zap AI",
+                                ) {
+                                    app.actions.push(Action::OpenZapAiForChat(chat.id.clone()));
+                                }
                                 if widgets::menu_item(
                                     ui,
                                     &palette,
@@ -935,6 +944,38 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             } else {
                                 Action::OpenChatSearch
                             });
+                        }
+                        if palette.vibrant() {
+                            ui.add_space(BUTTON_GAP);
+                        }
+                        let ai_active = app.zap_ai_modal_open
+                            && app
+                                .zap_ai_chat_context
+                                .as_ref()
+                                .is_some_and(|c| c.chat_id == chat.id);
+                        let ai_glass = ui.painter().add(egui::Shape::Noop);
+                        let ai_btn = theme::icon_button(
+                            ui,
+                            Icon::Sparkles,
+                            18.0,
+                            if ai_active {
+                                palette.accent
+                            } else {
+                                palette.secondary
+                            },
+                            palette.text,
+                            if ai_active {
+                                "Hide Zap AI panel"
+                            } else {
+                                "Ask Zap AI about this chat"
+                            },
+                        );
+                        if palette.vibrant() {
+                            ui.painter()
+                                .set(ai_glass, glass_button(&palette, ai_btn.rect));
+                        }
+                        if ai_btn.clicked() {
+                            app.actions.push(Action::OpenZapAiForChat(chat.id.clone()));
                         }
                     }
                     // A narrow window shows the list or the chat, not both;
@@ -1940,6 +1981,27 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                     })
                                     .layouter(&mut layouter)
                                     .show(ui);
+                                if output.response.changed()
+                                    && let Some(range) = output.cursor_range
+                                    && range.is_empty()
+                                {
+                                    let mut cursor_chars = range.primary.index.0;
+                                    if crate::emoji::convert_emoticons_on_boundary(
+                                        &mut app.composer,
+                                        &mut cursor_chars,
+                                    ) {
+                                        let next = egui::text::CCursor::new(cursor_chars);
+                                        let next_range =
+                                            egui::text::CCursorRange::one(next);
+                                        output.state.cursor.set_char_range(Some(next_range));
+                                        output.cursor_range = Some(next_range);
+                                        egui::TextEdit::store_state(
+                                            ui.ctx(),
+                                            id,
+                                            output.state.clone(),
+                                        );
+                                    }
+                                }
                                 // egui moves the caret on any pointer press, including a
                                 // secondary click. A modal menu also disables the field.
                                 // Keep the selection the menu acts on until it closes.
@@ -2199,7 +2261,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             if (send_key || send_click)
                 && (!app.composer.trim().is_empty() || !app.pending.is_empty())
             {
-                let text = std::mem::take(&mut app.composer);
+                let mut text = std::mem::take(&mut app.composer);
+                crate::emoji::convert_trailing_emoticons(&mut text);
                 if app.pending.is_empty() {
                     app.actions.push(Action::SendText {
                         chat: chat.id.clone(),
@@ -2753,7 +2816,7 @@ struct View<'a> {
     locale: crate::i18n::Locale,
     chat: &'a Chat,
     me: Option<&'a str>,
-    auto_download: bool,
+    auto_download: crate::settings::AutoDownloadPolicy,
     connected: bool,
     account_receipts_off: bool,
     poll_voting: &'a HashSet<(ChatId, String)>,
@@ -3230,7 +3293,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         locale: app.locale,
         chat,
         me: app.me.as_deref(),
-        auto_download: app.account().settings.auto_download,
+        auto_download: app.account().settings.auto_download_policy(),
         connected: app.link.is_connected(),
         account_receipts_off: app.account_receipts_off,
         poll_voting: &app.poll_voting,
@@ -7625,7 +7688,7 @@ pub(crate) fn list_menu(
         locale: app.locale,
         chat,
         me: app.me.as_deref(),
-        auto_download: app.settings.auto_download,
+        auto_download: app.settings.auto_download_policy(),
         connected: app.link.is_connected(),
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
@@ -9763,7 +9826,7 @@ fn album_tile(
     } else if media.path.is_none()
         && matches!(media.state, MediaState::Idle)
         && ui.is_rect_visible(rect)
-        && auto_download_allowed(media, false, view.auto_download)
+        && view.auto_download.allows_photo(media)
     {
         // A member comes into view as a single photo or video would, and
         // downloads by itself under the same setting and size limit.
@@ -9932,7 +9995,7 @@ fn carousel_picture(
     } else if !matches!(media.state, MediaState::Downloading)
         && (clicked
             || (visible
-                && auto_download_allowed(media, false, view.auto_download)
+                && view.auto_download.allows_photo(media)
                 && matches!(media.state, MediaState::Idle)))
     {
         actions.push(Action::Download {
@@ -11073,7 +11136,11 @@ fn picture(
         && !matches!(media.state, MediaState::Downloading);
     let auto = ui.is_rect_visible(rect)
         && matches!(media.state, MediaState::Idle)
-        && auto_download_allowed(media, sticker.is_some(), view.auto_download);
+        && if sticker.is_some() {
+            view.auto_download.allows_sticker(media)
+        } else {
+            view.auto_download.allows_photo(media)
+        };
     if wants || auto {
         actions.push(Action::Download {
             manual: wants,
@@ -11164,21 +11231,12 @@ fn motion_clip(
 }
 
 /// Whether this content downloads on its own once drawn, as the bubbles decide
-/// with `auto_download_allowed`: stickers always load, other media and
-/// documents follow the setting, and nothing over the size limit starts.
-fn download_starts_by_itself(content: &Content, auto_download: bool) -> bool {
-    match content {
-        Content::Sticker { media, .. } => auto_download_allowed(media, true, auto_download),
-        other => other
-            .media()
-            .is_some_and(|media| auto_download_allowed(media, false, auto_download)),
-    }
-}
-
-/// Stickers always download when visible, while other media follows the setting.
-/// Every automatic download still respects the shared size limit.
-fn auto_download_allowed(media: &Media, sticker: bool, auto_download: bool) -> bool {
-    media.is_within_download_limit() && (sticker || auto_download)
+/// with `AutoDownloadPolicy`: nothing over the size limit starts.
+fn download_starts_by_itself(
+    content: &Content,
+    auto_download: crate::settings::AutoDownloadPolicy,
+) -> bool {
+    auto_download.allows_content(content)
 }
 
 /// Draws a video. GIFs play in place; other videos play in the bubble once
@@ -11393,8 +11451,7 @@ fn video(
     let auto = ui.is_rect_visible(rect)
         && media.path.is_none()
         && matches!(media.state, MediaState::Idle)
-        && view.auto_download
-        && media.is_within_download_limit();
+        && view.auto_download.allows_video(media);
     if auto {
         actions.push(Action::Download {
             manual: false,
@@ -11787,8 +11844,7 @@ fn video_note(
     let auto = ui.is_rect_visible(rect)
         && media.path.is_none()
         && matches!(media.state, MediaState::Idle)
-        && view.auto_download
-        && media.is_within_download_limit();
+        && view.auto_download.allows_video(media);
     if auto {
         actions.push(Action::Download {
             manual: false,
@@ -11924,7 +11980,7 @@ fn attachment(
     let auto = ui.is_rect_visible(response.rect)
         && media.path.is_none()
         && matches!(media.state, MediaState::Idle)
-        && auto_download_allowed(media, false, view.auto_download);
+        && view.auto_download.allows_document(media);
     if auto {
         actions.push(Action::Download {
             manual: false,
@@ -12292,8 +12348,7 @@ fn voice_player(
     });
     let auto = media.path.is_none()
         && matches!(media.state, MediaState::Idle)
-        && view.auto_download
-        && media.is_within_download_limit();
+        && view.auto_download.allows_audio(media);
     if auto {
         actions.push(Action::Download {
             manual: false,
@@ -14191,7 +14246,7 @@ END:VCARD"
             locale: app.locale,
             chat: &chat,
             me: None,
-            auto_download: app.settings.auto_download,
+            auto_download: app.settings.auto_download_policy(),
             connected: false,
             poll_voting: &app.poll_voting,
             interactive_pending: &app.interactive_sending,
@@ -14357,10 +14412,18 @@ END:VCARD"
     #[test]
     fn visible_stickers_download_automatically_with_the_attachment_setting_off() {
         let mut sticker = media(Some(180), Some(180));
-        assert!(auto_download_allowed(&sticker, true, false));
-        assert!(!auto_download_allowed(&sticker, false, false));
+        let off = crate::settings::AutoDownloadPolicy::from_bool(false);
+        assert!(off.allows_sticker(&sticker));
+        assert!(!off.allows_photo(&sticker));
         sticker.size = crate::model::ATTACHMENT_DOWNLOAD_LIMIT + 1;
-        assert!(!auto_download_allowed(&sticker, true, false));
+        assert!(!off.allows_sticker(&sticker));
+
+        let no_videos = crate::settings::AutoDownloadPolicy {
+            videos: false,
+            ..Default::default()
+        };
+        assert!(!no_videos.allows_video(&media(Some(180), Some(180))));
+        assert!(no_videos.allows_photo(&media(Some(180), Some(180))));
     }
 
     /// The transcript's guess at a document row's height grows by a line
@@ -14412,7 +14475,10 @@ END:VCARD"
             crate::a11y::attachment_state(
                 crate::i18n::Locale::English,
                 content,
-                download_starts_by_itself(content, auto_download),
+                download_starts_by_itself(
+                    content,
+                    crate::settings::AutoDownloadPolicy::from_bool(auto_download),
+                ),
             )
         };
         let within = document(482_113);
